@@ -109,7 +109,12 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(subject, "Substitute bowler request")
         self.assertEqual(body, "Request body")
 
-    def test_auto_accepts_only_one_invite_for_each_event_date(self):
+    def test_auto_accepts_multiple_invites_for_the_same_event_date(self):
+        with history_state(self.path) as state:
+            state.execute(
+                "INSERT INTO accepted_invites VALUES "
+                "('old', '2026-01-01', '2026-10-13', 'pending')"
+            )
         first = {"message": {"id": "first", "labelIds": ["INBOX"]}}
         second = {"message": {"id": "second", "labelIds": ["INBOX"]}}
         self.gmail.users().history().list().execute.side_effect = [
@@ -136,12 +141,74 @@ class NotificationTests(unittest.TestCase):
             process_notification(self.gmail, "user@example.com", "15", path=self.path)
             process_notification(self.gmail, "user@example.com", "21", path=self.path)
 
-        accept.assert_called_once_with("http://email.dacrsc.com/c/invite-one")
+        self.assertEqual(
+            [call.args[0] for call in accept.call_args_list],
+            [
+                "http://email.dacrsc.com/c/invite-one",
+                "http://email.dacrsc.com/c/invite-two",
+            ],
+        )
         with history_state(self.path) as state:
             accepted = state.execute(
-                "SELECT event_date, message_id, status FROM accepted_invites"
-            ).fetchone()
-        self.assertEqual(accepted, ("2026-10-13", "first", "accepted"))
+                "SELECT event_date, message_id, status FROM accepted_invites "
+                "ORDER BY message_id"
+            ).fetchall()
+        self.assertEqual(
+            accepted,
+            [
+                ("2026-10-13", "first", "accepted"),
+                ("2026-10-13", "old", "pending"),
+                ("2026-10-13", "second", "accepted"),
+            ],
+        )
+
+    def test_old_date_index_is_removed_without_losing_invites(self):
+        from gmail_subscriber.repositories import MailboxRepository
+
+        with history_state(self.path) as state:
+            state.execute(
+                "INSERT INTO accepted_invites VALUES "
+                "('old', '2026-01-01', '2026-10-13', 'pending')"
+            )
+            state.execute(
+                "CREATE UNIQUE INDEX accepted_invites_event_date_idx "
+                "ON accepted_invites (event_date)"
+            )
+            MailboxRepository(state).create_tables()
+            MailboxRepository(state).record_accepted_invite("2026-10-13", "new")
+            rows = state.execute(
+                "SELECT message_id, status FROM accepted_invites ORDER BY message_id"
+            ).fetchall()
+        self.assertEqual(rows, [("new", "accepted"), ("old", "pending")])
+
+    def test_unconfirmed_invite_is_not_clicked_twice_on_redelivery(self):
+        self.gmail.users().history().list().execute.return_value = {
+            "history": [
+                {"messagesAdded": [{"message": {"id": "one", "labelIds": ["INBOX"]}}]}
+            ],
+            "historyId": "20",
+        }
+        self.gmail.users().messages().get().execute.return_value = api_message(
+            subject="Substitute bowler request for Player One; 10/13/2026",
+            body="Please accept: http://email.dacrsc.com/c/invite-one",
+        )
+        with (
+            patch(
+                "gmail_subscriber.services.accept_invite", return_value=False
+            ) as accept,
+            patch("gmail_subscriber.services.is_acceptable_date", return_value=True),
+            redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "needs manual review"):
+                process_notification(
+                    self.gmail, "user@example.com", "15", path=self.path
+                )
+            process_notification(self.gmail, "user@example.com", "15", path=self.path)
+        accept.assert_called_once()
+        with history_state(self.path) as state:
+            self.assertEqual(
+                state.execute("SELECT COUNT(*) FROM accepted_invites").fetchone()[0], 0
+            )
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -422,15 +489,12 @@ class PushTests(unittest.TestCase):
         from form_automation.services import _find_response_button
 
         page = MagicMock()
-        decline_button = MagicMock()
-        page.get_by_role.return_value = decline_button
-        decline_button.count.return_value = 1
-        decline_button.first.is_visible.return_value = True
-
         found = _find_response_button(page, "decline")
 
-        self.assertIs(found, decline_button.first)
-        self.assertEqual(page.get_by_role.call_args.kwargs["name"].pattern, "^decline$")
+        self.assertIsNotNone(found)
+        for call in page.get_by_role.call_args_list:
+            self.assertEqual(call.kwargs["name"].pattern, "^decline$")
+        found.wait_for.assert_called_once_with(state="visible", timeout=3000)
 
     def test_service_provider_reuses_service(self):
         from gmail_subscriber.dependencies import get_gmail_service

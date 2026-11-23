@@ -29,6 +29,7 @@ from __future__ import annotations
 import base64
 import logging
 import re
+import time
 from datetime import date, datetime
 from email import policy
 from email.message import EmailMessage
@@ -46,6 +47,7 @@ REQUEST_SUBJECT_RE = re.compile(
 # /c/ is the invite tracking link; /o/ is the open-tracking pixel.
 INVITE_URL_RE = re.compile(r"https?://[^\s\"'<>]+/c/[^\s\"'<>]+")
 DETROIT = ZoneInfo("America/Detroit")
+ELEMENT_WAIT_MS = 3000
 
 
 def parse_dac_invite(raw: str) -> tuple[str, date] | None:
@@ -119,10 +121,12 @@ def respond_to_invite(
     Returns ``True`` when the resulting page looks like a confirmation.
     Raises on navigation or click failures so the caller can retry later.
     """
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
     from playwright.sync_api import sync_playwright
 
     netloc = urlparse(invite_url).netloc
     logger.info("Opening DAC invite page (%s)", netloc)
+    started = time.monotonic()
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
         try:
@@ -130,44 +134,54 @@ def respond_to_invite(
             # Auto-confirm any JavaScript confirm() dialog the site shows.
             page.on("dialog", lambda dialog: dialog.accept())
             page.goto(invite_url, wait_until="domcontentloaded", timeout=timeout_ms)
-            # The tracking link redirects; let the landing page settle.
-            page.wait_for_load_state("networkidle", timeout=timeout_ms)
-            button = _find_response_button(page, action)
+            logger.info("DAC invite page loaded in %.3fs", time.monotonic() - started)
+            button = _find_response_button(page, action, timeout_ms=timeout_ms)
             if button is None:
                 logger.error("No %s button found on the invite page", action.title())
                 return False
-            button.click(timeout=timeout_ms)
-            page.wait_for_load_state("networkidle", timeout=timeout_ms)
-            text = page.locator("body").inner_text(timeout=timeout_ms)
-            response_word = "accepted" if action == "accept" else "declined"
-            if re.search(
-                rf"\b({response_word}|confirm|thank|success)\b", text, re.IGNORECASE
-            ):
-                logger.info("DAC invite %s (confirmation detected)", action)
-                return True
-            logger.warning(
-                "%s clicked but no confirmation text detected", action.title()
+            logger.info(
+                "DAC %s button ready in %.3fs", action, time.monotonic() - started
             )
-            return False
+            button.click(timeout=timeout_ms)
+            logger.info("DAC %s clicked in %.3fs", action, time.monotonic() - started)
+            response_word = "accepted" if action == "accept" else "declined"
+            confirmation = re.compile(
+                rf"\b({response_word}|confirm|thank|success)\b", re.IGNORECASE
+            )
+            try:
+                page.get_by_text(confirmation).filter(visible=True).first.wait_for(
+                    state="visible", timeout=min(timeout_ms, ELEMENT_WAIT_MS)
+                )
+            except PlaywrightTimeoutError:
+                logger.warning(
+                    "%s clicked but no confirmation text detected", action.title()
+                )
+                return False
+            logger.info(
+                "DAC invite %s confirmed in %.3fs", action, time.monotonic() - started
+            )
+            return True
         finally:
             browser.close()
 
 
-def _find_response_button(page, action: Literal["accept", "decline"]):
+def _find_response_button(
+    page, action: Literal["accept", "decline"], *, timeout_ms: int = 30000
+):
     """Return only the requested action's button or link."""
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
     name = re.compile(rf"^{re.escape(action)}$", re.IGNORECASE)
-    attempts = [
-        lambda: page.get_by_role("button", name=name),
-        lambda: page.get_by_role("link", name=name),
-        lambda: page.locator(f'input[type="submit"][value="{action.title()}"]'),
-        lambda: page.locator(f'input[type="button"][value="{action.title()}"]'),
-    ]
-    for attempt in attempts:
-        try:
-            locator = attempt()
-            if locator.count() > 0 and locator.first.is_visible():
-                return locator.first
-        except Exception as exc:  # noqa: BLE001 - try the next selector
-            logger.debug("Accept-button selector failed: %s", exc)
-            continue
-    return None
+    button = (
+        page.get_by_role("button", name=name)
+        .or_(page.get_by_role("link", name=name))
+        .or_(page.locator(f'input[type="submit"][value="{action.title()}"]'))
+        .or_(page.locator(f'input[type="button"][value="{action.title()}"]'))
+        .filter(visible=True)
+        .first
+    )
+    try:
+        button.wait_for(state="visible", timeout=min(timeout_ms, ELEMENT_WAIT_MS))
+    except PlaywrightTimeoutError:
+        return None
+    return button

@@ -70,10 +70,7 @@ class MailboxRepository:
                 "ALTER TABLE accepted_invites "
                 "ADD COLUMN status TEXT NOT NULL DEFAULT 'accepted'"
             )
-        self.connection.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS accepted_invites_event_date_idx "
-            "ON accepted_invites (event_date)"
-        )
+        self.connection.execute("DROP INDEX IF EXISTS accepted_invites_event_date_idx")
         self.connection.execute(
             "CREATE TABLE IF NOT EXISTS mailbox_processing_leases "
             "(mailbox_email TEXT PRIMARY KEY, lease_token TEXT NOT NULL, "
@@ -214,36 +211,17 @@ class MailboxRepository:
         )
         return bool(result.rowcount)
 
-    def was_invite_accepted(self, event_date: str) -> bool:
-        return (
-            self._execute(
-                "SELECT 1 FROM accepted_invites WHERE event_date = ?",
-                (event_date,),
-            ).fetchone()
-            is not None
-        )
-
-    def reserve_invite_date(self, event_date: str, message_id: str) -> bool:
-        result = self._execute(
-            "INSERT INTO accepted_invites "
-            "(message_id, accepted_at, event_date, status) "
-            "VALUES (?, ?, ?, 'pending') ON CONFLICT DO NOTHING",
-            (
-                message_id,
-                time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                event_date,
-            ),
-        )
-        return bool(result.rowcount)
-
     def record_accepted_invite(self, event_date: str, message_id: str) -> None:
         self._execute(
-            "UPDATE accepted_invites SET status = 'accepted', accepted_at = ? "
-            "WHERE event_date = ? AND message_id = ?",
+            "INSERT INTO accepted_invites "
+            "(message_id, accepted_at, event_date, status) VALUES (?, ?, ?, 'accepted') "
+            "ON CONFLICT (message_id) DO UPDATE SET "
+            "accepted_at = excluded.accepted_at, event_date = excluded.event_date, "
+            "status = excluded.status",
             (
+                message_id,
                 time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 event_date,
-                message_id,
             ),
         )
 

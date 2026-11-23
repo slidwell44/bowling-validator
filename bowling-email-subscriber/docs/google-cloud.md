@@ -139,11 +139,10 @@ The application creates these tables automatically in the configured database:
 - `mailbox_processing_leases` coordinates push processing across app replicas.
   It also holds a short cooldown after Gmail quota exhaustion, so retries do not
   immediately issue another Gmail request from a different replica.
-- `accepted_invites` reserves each event date uniquely and records the source
-  message and acceptance status. A pending reservation is retained if the
-  browser result is ambiguous; review it before manually clearing it to avoid
-  accepting the same date twice.
-- `processed_messages` stores each successfully processed substitute-bowler
+- `accepted_invites` records confirmed acceptances by message ID. Multiple
+  messages may have the same event date; availability is managed in DAC.
+  Pending records from older deployments remain available for review.
+- `processed_messages` stores each relevant substitute-bowler
   request, including its Gmail message ID, mailbox, subject, body, history ID,
   and processing timestamp. The message ID is unique, so Pub/Sub retries do
   not create duplicate history rows or duplicate body output. Messages whose
@@ -158,7 +157,7 @@ FROM processed_messages
 ORDER BY processed_at DESC;
 ```
 
-Review accepted or reserved event dates:
+Review recorded acceptances and older pending records:
 
 ```sql
 SELECT event_date, message_id, status, accepted_at
@@ -186,6 +185,9 @@ DAC invite automation requires Playwright Chromium in the deployed runtime. The
 notification handler only clicks Accept; it never follows the open-tracking
 pixel or clicks Decline. A separate `decline_invite` helper is available for an
 explicit test and is not used during normal notification processing.
+The message is recorded before the browser attempt, so an unconfirmed attempt
+is not automatically clicked again on redelivery and needs manual review.
+The DAC portal, not the database, determines availability for each date.
 
 If Gmail history expires, reset the cursor intentionally with matching cloud
 credentials:

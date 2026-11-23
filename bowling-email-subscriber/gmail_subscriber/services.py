@@ -429,21 +429,6 @@ def _process_notification_with_repository(
                             event_date,
                             message_id,
                         )
-                    elif repository.was_invite_accepted(event_date.isoformat()):
-                        logger.info(
-                            "DAC invite date %s already reserved or accepted; "
-                            "skipping message %s",
-                            event_date,
-                            message_id,
-                        )
-                    elif not repository.reserve_invite_date(
-                        event_date.isoformat(), message_id
-                    ):
-                        logger.info(
-                            "Another invite already reserved date %s; skipping %s",
-                            event_date,
-                            message_id,
-                        )
                     else:
                         logger.info(
                             "Auto-accepting DAC invite for %s (%s)",
@@ -456,8 +441,8 @@ def _process_notification_with_repository(
                             )
                         else:
                             raise RuntimeError(
-                                f"DAC invite {message_id} accepted-click did "
-                                "not confirm; leaving cursor so delivery retries"
+                                f"DAC invite {message_id} was not confirmed; "
+                                "message is already recorded and needs manual review"
                             )
         next_page_token = page.get("nextPageToken")
         if next_page_token:
