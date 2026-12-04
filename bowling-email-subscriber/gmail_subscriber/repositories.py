@@ -72,6 +72,14 @@ class MailboxRepository:
             )
         self.connection.execute("DROP INDEX IF EXISTS accepted_invites_event_date_idx")
         self.connection.execute(
+            "CREATE INDEX IF NOT EXISTS accepted_invites_date_lookup_idx "
+            "ON accepted_invites (event_date)"
+        )
+        self.connection.execute(
+            "CREATE TABLE IF NOT EXISTS invite_date_claims "
+            "(event_date TEXT PRIMARY KEY, message_id TEXT NOT NULL UNIQUE)"
+        )
+        self.connection.execute(
             "CREATE TABLE IF NOT EXISTS mailbox_processing_leases "
             "(mailbox_email TEXT PRIMARY KEY, lease_token TEXT NOT NULL, "
             "lease_until REAL NOT NULL)"
@@ -210,6 +218,46 @@ class MailboxRepository:
             (message_id, mailbox_email, subject, body, history_id),
         )
         return bool(result.rowcount)
+
+    def is_message_processed(self, message_id: str) -> bool:
+        return (
+            self._execute(
+                "SELECT 1 FROM processed_messages WHERE message_id = ?", (message_id,)
+            ).fetchone()
+            is not None
+        )
+
+    def record_message_and_claim_date(
+        self,
+        message_id: str,
+        mailbox_email: str,
+        subject: str,
+        body: str,
+        history_id: str,
+        event_date: str,
+    ) -> tuple[bool, bool]:
+        try:
+            message = self._execute_without_commit(
+                "INSERT INTO processed_messages "
+                "(message_id, mailbox_email, subject, body, history_id) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT (message_id) DO NOTHING",
+                (message_id, mailbox_email, subject, body, history_id),
+            )
+            if not message.rowcount:
+                self.connection.commit()
+                return False, False
+            claim = self._execute_without_commit(
+                "INSERT INTO invite_date_claims (event_date, message_id) "
+                "SELECT ?, ? WHERE NOT EXISTS "
+                "(SELECT 1 FROM accepted_invites WHERE event_date = ?) "
+                "ON CONFLICT DO NOTHING",
+                (event_date, message_id, event_date),
+            )
+            self.connection.commit()
+            return True, bool(claim.rowcount)
+        except Exception:
+            self.connection.rollback()
+            raise
 
     def record_accepted_invite(self, event_date: str, message_id: str) -> None:
         self._execute(

@@ -1,13 +1,16 @@
 import base64
 import io
 import json
+import os
+import sqlite3
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, redirect_stdout
 from datetime import date
 from email.message import EmailMessage
 from pathlib import Path
-from threading import Event, Lock, Thread
+from threading import Barrier, Event, Lock, Thread
 from unittest.mock import MagicMock, patch
 
 from fastapi import FastAPI
@@ -109,12 +112,7 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(subject, "Substitute bowler request")
         self.assertEqual(body, "Request body")
 
-    def test_auto_accepts_multiple_invites_for_the_same_event_date(self):
-        with history_state(self.path) as state:
-            state.execute(
-                "INSERT INTO accepted_invites VALUES "
-                "('old', '2026-01-01', '2026-10-13', 'pending')"
-            )
+    def test_accepts_first_invite_and_skips_second_for_same_date(self):
         first = {"message": {"id": "first", "labelIds": ["INBOX"]}}
         second = {"message": {"id": "second", "labelIds": ["INBOX"]}}
         self.gmail.users().history().list().execute.side_effect = [
@@ -136,6 +134,7 @@ class NotificationTests(unittest.TestCase):
                 "gmail_subscriber.services.accept_invite", return_value=True
             ) as accept,
             patch("gmail_subscriber.services.is_acceptable_date", return_value=True),
+            patch.dict(os.environ, {"GMAIL_CALENDAR_BUSY_CHECK_ENABLED": "true"}),
             redirect_stdout(io.StringIO()),
         ):
             process_notification(self.gmail, "user@example.com", "15", path=self.path)
@@ -143,10 +142,7 @@ class NotificationTests(unittest.TestCase):
 
         self.assertEqual(
             [call.args[0] for call in accept.call_args_list],
-            [
-                "http://email.dacrsc.com/c/invite-one",
-                "http://email.dacrsc.com/c/invite-two",
-            ],
+            ["http://email.dacrsc.com/c/invite-one"],
         )
         with history_state(self.path) as state:
             accepted = state.execute(
@@ -155,11 +151,7 @@ class NotificationTests(unittest.TestCase):
             ).fetchall()
         self.assertEqual(
             accepted,
-            [
-                ("2026-10-13", "first", "accepted"),
-                ("2026-10-13", "old", "pending"),
-                ("2026-10-13", "second", "accepted"),
-            ],
+            [("2026-10-13", "first", "accepted")],
         )
 
     def test_old_date_index_is_removed_without_losing_invites(self):
@@ -208,6 +200,183 @@ class NotificationTests(unittest.TestCase):
         with history_state(self.path) as state:
             self.assertEqual(
                 state.execute("SELECT COUNT(*) FROM accepted_invites").fetchone()[0], 0
+            )
+
+    def test_existing_accepted_or_pending_date_blocks_invite(self):
+        for status in ("accepted", "pending"):
+            with self.subTest(status=status):
+                with history_state(self.path) as state:
+                    state.execute(
+                        "INSERT INTO accepted_invites VALUES (?, ?, ?, ?)",
+                        (status, "2026-01-01", "2026-10-13", status),
+                    )
+                self.gmail.users().history().list().execute.return_value = {
+                    "history": [
+                        {
+                            "messagesAdded": [
+                                {"message": {"id": status, "labelIds": ["INBOX"]}}
+                            ]
+                        }
+                    ],
+                    "historyId": "20",
+                }
+                self.gmail.users().messages().get().execute.return_value = api_message(
+                    subject="Substitute bowler request for Player One; 10/13/2026",
+                    body="Please accept: http://email.dacrsc.com/c/invite-one",
+                )
+                with (
+                    patch("gmail_subscriber.services.accept_invite") as accept,
+                    patch(
+                        "gmail_subscriber.services.is_acceptable_date",
+                        return_value=True,
+                    ),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    process_notification(
+                        self.gmail, "user@example.com", "15", path=self.path
+                    )
+                accept.assert_not_called()
+                with history_state(self.path) as state:
+                    state.execute("DELETE FROM accepted_invites")
+                    state.execute("UPDATE mailbox SET history_id = '10'")
+
+    def test_date_claim_is_atomic_across_database_connections(self):
+        from gmail_subscriber.repositories import MailboxRepository
+
+        barrier = Barrier(2)
+
+        def claim(message_id):
+            with closing(
+                sqlite3.connect(self.path, check_same_thread=False)
+            ) as connection:
+                repository = MailboxRepository(connection)
+                barrier.wait(timeout=5)
+                return repository.record_message_and_claim_date(
+                    message_id,
+                    "user@example.com",
+                    "subject",
+                    "body",
+                    "15",
+                    "2026-10-13",
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(claim, ("first", "second")))
+        self.assertCountEqual(results, [(True, True), (True, False)])
+        with history_state(self.path) as state:
+            self.assertEqual(
+                state.execute("SELECT COUNT(*) FROM invite_date_claims").fetchone()[0],
+                1,
+            )
+            self.assertEqual(
+                state.execute("SELECT COUNT(*) FROM processed_messages").fetchone()[0],
+                2,
+            )
+
+    def test_different_dates_can_both_be_claimed(self):
+        from gmail_subscriber.repositories import MailboxRepository
+
+        with MailboxRepository.from_settings(self.path) as repository:
+            for message_id, event_date in (
+                ("first", "2026-10-13"),
+                ("second", "2026-10-14"),
+            ):
+                self.assertEqual(
+                    repository.record_message_and_claim_date(
+                        message_id,
+                        "user@example.com",
+                        "subject",
+                        "body",
+                        "15",
+                        event_date,
+                    ),
+                    (True, True),
+                )
+
+    def test_push_accepts_without_calendar_even_if_old_setting_is_enabled(self):
+        from gmail_subscriber.dependencies import provide_gmail_subscriber_service
+        from gmail_subscriber.repositories import MailboxRepository
+
+        self.gmail.users().history().list().execute.return_value = {
+            "history": [
+                {"messagesAdded": [{"message": {"id": "one", "labelIds": ["INBOX"]}}]}
+            ],
+            "historyId": "20",
+        }
+        self.gmail.users().messages().get().execute.return_value = api_message(
+            subject="Substitute bowler request for Player One; 10/13/2026",
+            body="Please accept: http://email.dacrsc.com/c/invite-one",
+        )
+        app = FastAPI()
+        app.include_router(router)
+        with closing(sqlite3.connect(self.path, check_same_thread=False)) as connection:
+            repository = MailboxRepository(connection)
+            app.dependency_overrides[provide_gmail_subscriber_service] = lambda: (
+                GmailSubscriberService(repository, self.gmail)
+            )
+            envelope = {
+                "message": {
+                    "data": base64.b64encode(
+                        json.dumps(
+                            {"emailAddress": "user@example.com", "historyId": "15"}
+                        ).encode()
+                    ).decode()
+                }
+            }
+            with (
+                patch.dict(os.environ, {"GMAIL_CALENDAR_BUSY_CHECK_ENABLED": "true"}),
+                patch(
+                    "gmail_subscriber.services.GmailSubscriberService.verify_identity"
+                ),
+                patch(
+                    "gmail_subscriber.services.is_acceptable_date", return_value=True
+                ),
+                patch(
+                    "gmail_subscriber.services.accept_invite", return_value=True
+                ) as accept,
+                redirect_stdout(io.StringIO()),
+            ):
+                response = TestClient(app).post(
+                    "/gmail-subscriber/push",
+                    json=envelope,
+                    headers={"Authorization": "Bearer test"},
+                )
+            self.assertEqual(response.status_code, 204)
+            accept.assert_called_once_with("http://email.dacrsc.com/c/invite-one")
+            self.assertEqual(
+                repository.connection.execute(
+                    "SELECT event_date, status FROM accepted_invites"
+                ).fetchone(),
+                ("2026-10-13", "accepted"),
+            )
+
+    def test_claim_failure_rolls_back_processed_message(self):
+        from gmail_subscriber.repositories import MailboxRepository
+
+        with history_state(self.path) as state:
+            repository = MailboxRepository(state)
+            execute = repository._execute_without_commit
+            calls = 0
+
+            def execute_then_fail(query, parameters):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return execute(query, parameters)
+                raise RuntimeError("claim failed")
+
+            with (
+                patch.object(
+                    repository, "_execute_without_commit", side_effect=execute_then_fail
+                ),
+                self.assertRaisesRegex(RuntimeError, "claim failed"),
+            ):
+                repository.record_message_and_claim_date(
+                    "one", "user@example.com", "subject", "body", "15", "2026-10-13"
+                )
+            self.assertEqual(
+                state.execute("SELECT COUNT(*) FROM processed_messages").fetchone()[0],
+                0,
             )
 
     def setUp(self):
@@ -445,7 +614,9 @@ class PushTests(unittest.TestCase):
         active_calls = 0
         maximum_active_calls = 0
 
-        def fake_process_notification(_gmail, email, _history_id, _repository):
+        def fake_process_notification(
+            _gmail, email, _history_id, _repository, **_kwargs
+        ):
             nonlocal active_calls, maximum_active_calls
             with state_lock:
                 active_calls += 1

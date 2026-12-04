@@ -9,7 +9,8 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from config import GoogleSettings
 
 TOKEN_FILE: Path = Path(__file__).resolve().parents[1] / "gmail-token.json"
-SCOPES: list[str] = ["https://www.googleapis.com/auth/gmail.readonly"]
+GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
+SCOPES: list[str] = [GMAIL_SCOPE]
 
 
 class _Callback:

@@ -26,7 +26,7 @@ from form_automation.services import (
     parse_dac_invite_content,
 )
 from gmail_subscriber.repositories import STATE_FILE, MailboxRepository
-from scripts.oauth import SCOPES, TOKEN_FILE
+from scripts.oauth import GMAIL_SCOPE, TOKEN_FILE
 
 if TYPE_CHECKING:
     from googleapiclient._apis.gmail.v1 import GmailResource
@@ -43,7 +43,9 @@ class GmailAuthorizationExpired(RuntimeError):
 
 class GmailSubscriberService:
     def __init__(
-        self, repository: MailboxRepository, gmail_service: GmailResource
+        self,
+        repository: MailboxRepository,
+        gmail_service: GmailResource,
     ) -> None:
         self.repository = repository
         self._gmail_service = gmail_service
@@ -53,16 +55,18 @@ class GmailSubscriberService:
         return build(
             "gmail",
             "v1",
-            credentials=GmailSubscriberService.load_credentials(),
+            credentials=GmailSubscriberService.load_credentials(scopes=[GMAIL_SCOPE]),
             cache_discovery=False,
         )
 
     @staticmethod
-    def load_credentials() -> Credentials:
+    def load_credentials(*, scopes: list[str] | None = None) -> Credentials:
+        if scopes is None:
+            scopes = [GMAIL_SCOPE]
         token_json = GmailSettings().TOKEN_JSON
         if token_json:
             credentials = Credentials.from_authorized_user_info(
-                json.loads(token_json.get_secret_value()), SCOPES
+                json.loads(token_json.get_secret_value()), scopes
             )
         else:
             if not TOKEN_FILE.exists():
@@ -70,7 +74,7 @@ class GmailSubscriberService:
                     "Gmail is not authorized. Run: uv run python -m scripts.oauth"
                 )
             credentials: Credentials = Credentials.from_authorized_user_file(
-                str(TOKEN_FILE), SCOPES
+                str(TOKEN_FILE), scopes
             )
         if not credentials.refresh_token:
             raise RuntimeError(
@@ -127,7 +131,12 @@ class GmailSubscriberService:
 
     def process_notification(self, email: str, history_id: str):
         with _gmail_api_lock:
-            return process_notification(self.gmail, email, history_id, self.repository)
+            return process_notification(
+                self.gmail,
+                email,
+                history_id,
+                self.repository,
+            )
 
     @property
     def gmail(self) -> GmailResource:
@@ -300,7 +309,12 @@ def process_notification(
 ):
     if repository is None:
         with MailboxRepository.from_settings(path) as repository_context:
-            return process_notification(gmail, email, history_id, repository_context)
+            return process_notification(
+                gmail,
+                email,
+                history_id,
+                repository_context,
+            )
     lease_token = uuid.uuid4().hex
     if not repository.acquire_processing_lease(email, lease_token):
         raise GmailProcessingBusy("Mailbox is already processing or in quota cooldown")
@@ -319,7 +333,10 @@ def process_notification(
 
 
 def _process_notification_with_repository(
-    gmail, email: str, history_id: str, repository: MailboxRepository
+    gmail,
+    email: str,
+    history_id: str,
+    repository: MailboxRepository,
 ):
     # Persist progress only after every history page succeeds.
     cursor = repository.get_history_id(email)
@@ -404,9 +421,31 @@ def _process_notification_with_repository(
                         subject,
                     )
                     continue
-                inserted = repository.record_processed_message(
-                    message_id, email, subject, body, history_id
+                if repository.is_message_processed(message_id):
+                    logger.info(
+                        "Skipping already processed message %s; "
+                        "Pub/Sub redelivery or overlapping history",
+                        message_id,
+                    )
+                    continue
+                invite = parse_dac_invite_content(
+                    _message_header(message, "from"), subject, body
                 )
+                eligible = invite is not None and is_acceptable_date(invite[1])
+                if eligible and invite is not None:
+                    inserted, claimed = repository.record_message_and_claim_date(
+                        message_id,
+                        email,
+                        subject,
+                        body,
+                        history_id,
+                        invite[1].isoformat(),
+                    )
+                else:
+                    inserted = repository.record_processed_message(
+                        message_id, email, subject, body, history_id
+                    )
+                    claimed = False
                 if not inserted:
                     logger.info(
                         "Skipping already processed message %s; "
@@ -418,14 +457,18 @@ def _process_notification_with_repository(
                     f"\n--- Gmail message {message_id}: {subject} ---\n{body}\n",
                     flush=True,
                 )
-                invite = parse_dac_invite_content(
-                    _message_header(message, "from"), subject, body
-                )
                 if invite is not None:
                     invite_url, event_date = invite
-                    if not is_acceptable_date(event_date):
+                    if not eligible:
                         logger.info(
                             "Skipping DAC invite for past date %s (%s)",
+                            event_date,
+                            message_id,
+                        )
+                    elif not claimed:
+                        logger.info(
+                            "Skipping DAC invite for %s (%s): date already "
+                            "accepted or claimed",
                             event_date,
                             message_id,
                         )

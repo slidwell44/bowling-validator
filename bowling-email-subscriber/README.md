@@ -18,10 +18,12 @@ When a DAC substitute-bowler request arrives (`Substitute bowler request for ...
 from DAC Mail), the service extracts the accept URL from the message and completes
 the acceptance automatically: headless Chromium (Playwright) opens the invite page,
 clicks the Accept button, and verifies the confirmation. Invites for past dates
-are skipped. The DAC portal controls availability; the service does not block
-other invites for an already-recorded date. Each message is recorded before the
-attempt to prevent duplicate clicks on redelivery. An unconfirmed attempt needs
-manual review: it will not be clicked again automatically.
+are skipped. The service skips dates already present in `accepted_invites` and
+atomically claims each new date before opening the browser, preventing concurrent
+acceptances for the same date. It does not consult Google Calendar, even if old
+Calendar configuration variables remain set. Each message is recorded before
+the browser attempt to prevent duplicate clicks on redelivery. An unconfirmed
+attempt retains its date claim and needs manual review.
 
 The browser waits for the response button rather than unrelated network traffic
 to finish, and logs elapsed times for page load, button readiness, click, and

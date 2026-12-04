@@ -5,7 +5,7 @@ application. It assumes the Google Cloud project is `bowling-subscriber` and
 the application URL is:
 
 ```text
-https://bowling-email-subscriber.fastapicloud.dev
+https://bowling-email-subscriber-49701902932.us-central1.run.app
 ```
 
 ## Local Gmail authorization
@@ -24,7 +24,7 @@ Run the OAuth helper from `bowling-email-subscriber`:
 uv run python -m scripts.oauth
 ```
 
-Open the printed URL and approve read access. The callback is
+Open the printed URL and approve Gmail read access. The callback is
 `http://localhost:8080/`. In a remote development container, forward port 8080
 to the machine running the browser. The command saves `gmail-token.json` only
 when Google returns a refresh token.
@@ -35,11 +35,10 @@ Verify the mailbox locally with:
 uv run python -m scripts.labels
 ```
 
-## FastAPI Cloud settings
+## Deployment settings
 
-Connect the Neon PostgreSQL resource to the app. FastAPI Cloud should create
-the encrypted `DATABASE_URL` secret automatically. The application requires
-PostgreSQL whenever `GMAIL_TOKEN_JSON` is configured.
+Connect the Neon PostgreSQL resource to the app using the `DATABASE_URL` secret.
+The application requires PostgreSQL whenever `GMAIL_TOKEN_JSON` is configured.
 
 Configure these application secrets and variables:
 
@@ -48,16 +47,19 @@ Configure these application secrets and variables:
 | `DATABASE_URL` | Neon PostgreSQL connection string |
 | `GMAIL_TOKEN_JSON` | Complete contents of the local `gmail-token.json` |
 | `GMAIL_PUBSUB_TOPIC` | `projects/bowling-subscriber/topics/gmail-inbox` |
-| `GMAIL_PUSH_AUDIENCE` | `https://bowling-email-subscriber.fastapicloud.dev/gmail-subscriber/push` |
+| `GMAIL_PUSH_AUDIENCE` | `https://bowling-email-subscriber-49701902932.us-central1.run.app/gmail-subscriber/push` |
 | `GMAIL_PUSH_SERVICE_ACCOUNT` | `gmail-push@bowling-subscriber.iam.gserviceaccount.com` |
-| `GMAIL_WATCH_AUDIENCE` | `https://bowling-email-subscriber.fastapicloud.dev/gmail-subscriber/watch` |
+| `GMAIL_WATCH_AUDIENCE` | The configured Cloud Scheduler watch endpoint audience |
 | `GMAIL_WATCH_SERVICE_ACCOUNT` | `gmail-watch@bowling-subscriber.iam.gserviceaccount.com` |
 | `LOGFIRE_TOKEN` | Logfire write token (enables tracing/metrics in production) |
 
 Optionally configure `GMAIL_ADMIN_TOKEN` to protect the HTTP labels endpoint.
 Do not commit or paste OAuth tokens or database URLs.
 
-Deploy from the application directory:
+For Cloud Run, build and deploy a new image from the application directory,
+preserving the service's existing environment and secrets. See
+`deploy-cloud-run.sh` for the initial service setup. For FastAPI Cloud, deploy
+from the application directory:
 
 ```bash
 uv run fastapi login
@@ -95,7 +97,7 @@ file is required.
 Create the authenticated Pub/Sub push subscription:
 
 ```bash
-APP_URL=https://bowling-email-subscriber.fastapicloud.dev
+APP_URL=https://bowling-email-subscriber-49701902932.us-central1.run.app
 
 gcloud pubsub subscriptions create gmail-inbox-push \
   --topic=gmail-inbox \
@@ -133,15 +135,13 @@ The application creates these tables automatically in the configured database:
 - `history_sync_checkpoints` stores the current history start ID and next-page
   token so a quota retry resumes at the page that failed instead of rereading
   earlier pages.
-- `history_sync_checkpoints` stores the current Gmail history pagination token.
-  If Gmail rate-limits a multi-page sync, the next Pub/Sub retry resumes at the
-  saved page instead of rereading earlier history pages.
 - `mailbox_processing_leases` coordinates push processing across app replicas.
   It also holds a short cooldown after Gmail quota exhaustion, so retries do not
   immediately issue another Gmail request from a different replica.
-- `accepted_invites` records confirmed acceptances by message ID. Multiple
-  messages may have the same event date; availability is managed in DAC.
-  Pending records from older deployments remain available for review.
+- `accepted_invites` records confirmed acceptances by message ID. Existing
+  duplicate dates and pending records from older deployments remain intact.
+- `invite_date_claims` atomically reserves each new date before a browser
+  attempt; a claim without a confirmed acceptance requires manual review.
 - `processed_messages` stores each relevant substitute-bowler
   request, including its Gmail message ID, mailbox, subject, body, history ID,
   and processing timestamp. The message ID is unique, so Pub/Sub retries do
@@ -165,6 +165,15 @@ FROM accepted_invites
 ORDER BY event_date DESC;
 ```
 
+Review current date claims and their confirmation status:
+
+```sql
+SELECT c.event_date, c.message_id, a.status
+FROM invite_date_claims c
+LEFT JOIN accepted_invites a ON a.message_id = c.message_id
+ORDER BY c.event_date DESC;
+```
+
 ## Behavior and recovery
 
 The watch observes new `INBOX` messages. The application logs the body when the
@@ -185,9 +194,14 @@ DAC invite automation requires Playwright Chromium in the deployed runtime. The
 notification handler only clicks Accept; it never follows the open-tracking
 pixel or clicks Decline. A separate `decline_invite` helper is available for an
 explicit test and is not used during normal notification processing.
-The message is recorded before the browser attempt, so an unconfirmed attempt
-is not automatically clicked again on redelivery and needs manual review.
-The DAC portal, not the database, determines availability for each date.
+The application does not consult Google Calendar. A date already present in
+`accepted_invites` (including an older pending row) is skipped. Otherwise, a
+database-backed date claim and the processed message are saved atomically before
+the browser attempt, preventing concurrent clicks for the same date. An
+unconfirmed attempt retains its claim and is not automatically clicked again;
+review the DAC portal before taking any manual recovery action.
+Messages recorded by earlier versions remain recorded and are not automatically
+replayed by this change; check any missed or unconfirmed invite directly in DAC.
 
 If Gmail history expires, reset the cursor intentionally with matching cloud
 credentials:
@@ -197,7 +211,7 @@ uv run python -m scripts.watch --reset-history
 ```
 
 Reauthorize locally and replace `GMAIL_TOKEN_JSON` if the OAuth refresh token
-expires.
+expires. Existing tokens that also grant Calendar access remain usable.
 
 ## References
 
