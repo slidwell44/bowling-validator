@@ -18,9 +18,16 @@ When a DAC substitute-bowler request arrives (`Substitute bowler request for ...
 from DAC Mail), the service extracts the accept URL from the message and completes
 the acceptance automatically: headless Chromium (Playwright) opens the invite page,
 clicks the Accept button, and verifies the confirmation. Invites for past dates
-are skipped, and each event date is reserved in Neon before browser automation
-starts so another request for that date cannot be accepted. An uncertain attempt
-stays reserved for manual review rather than risking a duplicate acceptance.
+are skipped. The service skips dates already present in `accepted_invites` and
+atomically claims each new date before opening the browser, preventing concurrent
+acceptances for the same date. It does not consult Google Calendar, even if old
+Calendar configuration variables remain set. Each message is recorded before
+the browser attempt to prevent duplicate clicks on redelivery. An unconfirmed
+attempt retains its date claim and needs manual review.
+
+The browser waits for the response button rather than unrelated network traffic
+to finish, and logs elapsed times for page load, button readiness, click, and
+confirmation. Button and confirmation waits are bounded to three seconds.
 
 Form automation requires Playwright Chromium in the runtime environment:
 
@@ -46,7 +53,7 @@ uv run fastapi dev main.py
 Run the quality checks with:
 
 ```bash
-uv run python -m unittest gmail_subscriber.test_notifications
+uv run python -m unittest gmail_subscriber.test_notifications form_automation.test_services
 uv run ruff check .
 uv run ruff format --check .
 uv run pyrefly check

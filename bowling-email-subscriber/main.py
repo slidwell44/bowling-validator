@@ -22,6 +22,8 @@ logfire.configure(
         logfire_settings.TOKEN.get_secret_value() if logfire_settings.TOKEN else None
     ),
     send_to_logfire="if-token-present",
+    # Cloud Run/Pub/Sub inject traceparent headers; don't adopt them as parents.
+    distributed_tracing=False,
 )
 logfire.instrument_system_metrics()
 
