@@ -41,8 +41,9 @@ def _connect_postgres(url: str):
 
 
 class MailboxRepository:
-    def __init__(self, connection: Any) -> None:
+    def __init__(self, connection: Any, reconnect: Any = None) -> None:
         self.connection = connection
+        self._reconnect = reconnect
 
     def create_tables(self) -> None:
         self.connection.execute(
@@ -108,26 +109,31 @@ class MailboxRepository:
             else sqlite3.connect(path, timeout=30)
         )
         try:
-            repository = cls(connection)
+            repository = cls(
+                connection,
+                (lambda: _connect_postgres(database_url.get_secret_value()))
+                if database_url
+                else None,
+            )
             if create_schema:
                 if database_url:
                     connection.execute(
                         "SELECT pg_advisory_xact_lock(%s)", (SCHEMA_LOCK_ID,)
                     )
                 repository.create_tables()
-            connection.commit()
+            repository.connection.commit()
             yield repository
-            connection.commit()
+            repository.connection.commit()
         except Exception:
             try:
-                connection.rollback()
+                repository.connection.rollback()
             except Exception:
                 logger.exception(
                     "Database rollback failed; preserving the original exception"
                 )
             raise
         finally:
-            connection.close()
+            repository.connection.close()
 
     def save_watch_expiration(self, email: str, expiration_ms: int) -> None:
         self._execute(
@@ -318,8 +324,22 @@ class MailboxRepository:
         )
 
     def _execute(self, query: str, parameters: tuple[Any, ...]):
-        cursor = self._execute_without_commit(query, parameters)
-        self.connection.commit()
+        # Each call here is its own committed transaction, so it is safe to
+        # reconnect and retry once if the server dropped an idle connection.
+        try:
+            cursor = self._execute_without_commit(query, parameters)
+            self.connection.commit()
+        except psycopg.OperationalError as exc:
+            if self._reconnect is None:
+                raise
+            logger.warning("Database connection lost; reconnecting: %s", exc)
+            try:
+                self.connection.close()
+            except Exception:
+                pass
+            self.connection = self._reconnect()
+            cursor = self._execute_without_commit(query, parameters)
+            self.connection.commit()
         return cursor
 
     def _execute_without_commit(self, query: str, parameters: tuple[Any, ...]):

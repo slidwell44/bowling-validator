@@ -329,7 +329,11 @@ def process_notification(
             logger.exception("Could not persist Gmail quota cooldown")
         raise
     finally:
-        repository.release_processing_lease(email, lease_token)
+        try:
+            repository.release_processing_lease(email, lease_token)
+        except Exception:
+            # The lease expires on its own; don't mask the real outcome.
+            logger.exception("Could not release Gmail processing lease")
 
 
 def _process_notification_with_repository(

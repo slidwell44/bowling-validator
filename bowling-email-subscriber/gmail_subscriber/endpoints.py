@@ -189,26 +189,28 @@ def receive_push(
     )
     try:
         service.process_notification(notification.emailAddress, notification.historyId)
-    except GmailProcessingBusy as exc:
+    except GmailProcessingBusy:
         logger.info(
             "Deferring Pub/Sub delivery %s: mailbox processing is active",
             delivery_id,
         )
-        raise HTTPException(
-            503,
+        # Expected backpressure: return 503 so Pub/Sub redelivers, without
+        # raising (which Logfire records as an exception).
+        return Response(
             "Mailbox processing is already active; retry later",
+            status_code=503,
             headers={"Retry-After": "30"},
-        ) from exc
-    except GmailQuotaExceeded as exc:
+        )
+    except GmailQuotaExceeded:
         logger.warning(
             "Deferring Pub/Sub delivery %s: Gmail quota reached; retry after 60s",
             delivery_id,
         )
-        raise HTTPException(
-            503,
+        return Response(
             "Gmail quota temporarily exceeded; retry later",
+            status_code=503,
             headers={"Retry-After": "60"},
-        ) from exc
+        )
     except Exception as exc:
         logger.exception("Unhandled error processing Pub/Sub delivery %s", delivery_id)
         raise HTTPException(
