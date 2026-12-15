@@ -21,6 +21,7 @@ from googleapiclient.errors import HttpError
 
 from config import GmailSettings
 from form_automation.services import (
+    InviteOutcome,
     accept_invite,
     is_acceptable_date,
     parse_dac_invite_content,
@@ -482,14 +483,24 @@ def _process_notification_with_repository(
                             event_date,
                             message_id,
                         )
-                        if accept_invite(invite_url):
+                        outcome = accept_invite(invite_url)
+                        if outcome == InviteOutcome.CONFIRMED:
                             repository.record_accepted_invite(
                                 event_date.isoformat(), message_id
                             )
+                        elif outcome == InviteOutcome.UNAVAILABLE:
+                            # Already filled by someone else; retrying can't help.
+                            logger.warning(
+                                "DAC invite %s (%s) is no longer available",
+                                event_date,
+                                message_id,
+                            )
+                            repository.release_date_claim(message_id)
                         else:
+                            repository.release_message_claim(message_id)
                             raise RuntimeError(
                                 f"DAC invite {message_id} was not confirmed; "
-                                "message is already recorded and needs manual review"
+                                "released for retry on redelivery"
                             )
         next_page_token = page.get("nextPageToken")
         if next_page_token:

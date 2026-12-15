@@ -34,6 +34,7 @@ from datetime import date, datetime
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
+from enum import StrEnum
 from typing import Literal
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
@@ -48,6 +49,19 @@ REQUEST_SUBJECT_RE = re.compile(
 INVITE_URL_RE = re.compile(r"https?://[^\s\"'<>]+/c/[^\s\"'<>]+")
 DETROIT = ZoneInfo("America/Detroit")
 ELEMENT_WAIT_MS = 3000
+# The confirmation page loads after a server round trip, so it gets longer.
+CONFIRMATION_WAIT_MS = 15000
+
+
+class InviteOutcome(StrEnum):
+    CONFIRMED = "confirmed"
+    # No response button: the request was already filled or withdrawn.
+    UNAVAILABLE = "unavailable"
+    # The click happened but no confirmation was seen; safe to retry.
+    UNCLEAR = "unclear"
+
+
+BLOCKED_RESOURCE_TYPES = frozenset({"image", "media", "font"})
 
 
 def parse_dac_invite(raw: str) -> tuple[str, date] | None:
@@ -100,12 +114,12 @@ def is_acceptable_date(event_date: date) -> bool:
     return event_date >= datetime.now(DETROIT).date()
 
 
-def accept_invite(invite_url: str, *, timeout_ms: int = 30000) -> bool:
+def accept_invite(invite_url: str, *, timeout_ms: int = 30000) -> InviteOutcome:
     """Open the invite URL headlessly, click Accept, verify confirmation."""
     return respond_to_invite(invite_url, "accept", timeout_ms=timeout_ms)
 
 
-def decline_invite(invite_url: str, *, timeout_ms: int = 30000) -> bool:
+def decline_invite(invite_url: str, *, timeout_ms: int = 30000) -> InviteOutcome:
     """Open the invite URL headlessly, click Decline, verify confirmation."""
     return respond_to_invite(invite_url, "decline", timeout_ms=timeout_ms)
 
@@ -115,10 +129,12 @@ def respond_to_invite(
     action: Literal["accept", "decline"],
     *,
     timeout_ms: int = 30000,
-) -> bool:
+) -> InviteOutcome:
     """Follow a DAC invitation and submit the selected response.
 
-    Returns ``True`` when the resulting page looks like a confirmation.
+    Returns :attr:`InviteOutcome.CONFIRMED` when the resulting page looks like
+    a confirmation, ``UNAVAILABLE`` when there is no response button and
+    ``UNCLEAR`` when the click could not be confirmed.
     Raises on navigation or click failures so the caller can retry later.
     """
     from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
@@ -131,6 +147,15 @@ def respond_to_invite(
         browser = playwright.chromium.launch(headless=True)
         try:
             page = browser.new_page()
+            # Skip heavy assets; only the button and confirmation text matter.
+            page.route(
+                "**/*",
+                lambda route: (
+                    route.abort()
+                    if route.request.resource_type in BLOCKED_RESOURCE_TYPES
+                    else route.continue_()
+                ),
+            )
             # Auto-confirm any JavaScript confirm() dialog the site shows.
             page.on("dialog", lambda dialog: dialog.accept())
             page.goto(invite_url, wait_until="domcontentloaded", timeout=timeout_ms)
@@ -138,7 +163,7 @@ def respond_to_invite(
             button = _find_response_button(page, action, timeout_ms=timeout_ms)
             if button is None:
                 logger.error("No %s button found on the invite page", action.title())
-                return False
+                return InviteOutcome.UNAVAILABLE
             logger.info(
                 "DAC %s button ready in %.3fs", action, time.monotonic() - started
             )
@@ -150,17 +175,17 @@ def respond_to_invite(
             )
             try:
                 page.get_by_text(confirmation).filter(visible=True).first.wait_for(
-                    state="visible", timeout=min(timeout_ms, ELEMENT_WAIT_MS)
+                    state="visible", timeout=min(timeout_ms, CONFIRMATION_WAIT_MS)
                 )
             except PlaywrightTimeoutError:
                 logger.warning(
                     "%s clicked but no confirmation text detected", action.title()
                 )
-                return False
+                return InviteOutcome.UNCLEAR
             logger.info(
                 "DAC invite %s confirmed in %.3fs", action, time.monotonic() - started
             )
-            return True
+            return InviteOutcome.CONFIRMED
         finally:
             browser.close()
 

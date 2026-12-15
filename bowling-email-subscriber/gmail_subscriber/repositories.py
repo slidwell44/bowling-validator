@@ -265,6 +265,26 @@ class MailboxRepository:
             self.connection.rollback()
             raise
 
+    def release_message_claim(self, message_id: str) -> None:
+        """Forget a message and its date claim so a redelivery retries it."""
+        try:
+            self._execute_without_commit(
+                "DELETE FROM invite_date_claims WHERE message_id = ?", (message_id,)
+            )
+            self._execute_without_commit(
+                "DELETE FROM processed_messages WHERE message_id = ?", (message_id,)
+            )
+            self.connection.commit()
+        except Exception:
+            self.connection.rollback()
+            raise
+
+    def release_date_claim(self, message_id: str) -> None:
+        """Free the date for a later invite; the message stays processed."""
+        self._execute(
+            "DELETE FROM invite_date_claims WHERE message_id = ?", (message_id,)
+        )
+
     def record_accepted_invite(self, event_date: str, message_id: str) -> None:
         self._execute(
             "INSERT INTO accepted_invites "

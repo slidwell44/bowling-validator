@@ -18,7 +18,11 @@ from fastapi.testclient import TestClient
 from googleapiclient.errors import HttpError
 from psycopg import OperationalError
 
-from form_automation.services import is_acceptable_date, parse_dac_invite
+from form_automation.services import (
+    InviteOutcome,
+    is_acceptable_date,
+    parse_dac_invite,
+)
 from gmail_subscriber.endpoints import router
 from gmail_subscriber.services import (
     GmailProcessingBusy,
@@ -131,7 +135,8 @@ class NotificationTests(unittest.TestCase):
         ]
         with (
             patch(
-                "gmail_subscriber.services.accept_invite", return_value=True
+                "gmail_subscriber.services.accept_invite",
+                return_value=InviteOutcome.CONFIRMED,
             ) as accept,
             patch("gmail_subscriber.services.is_acceptable_date", return_value=True),
             patch.dict(os.environ, {"GMAIL_CALENDAR_BUSY_CHECK_ENABLED": "true"}),
@@ -173,7 +178,7 @@ class NotificationTests(unittest.TestCase):
             ).fetchall()
         self.assertEqual(rows, [("new", "accepted"), ("old", "pending")])
 
-    def test_unconfirmed_invite_is_not_clicked_twice_on_redelivery(self):
+    def test_unconfirmed_invite_is_retried_on_redelivery(self):
         self.gmail.users().history().list().execute.return_value = {
             "history": [
                 {"messagesAdded": [{"message": {"id": "one", "labelIds": ["INBOX"]}}]}
@@ -186,20 +191,49 @@ class NotificationTests(unittest.TestCase):
         )
         with (
             patch(
-                "gmail_subscriber.services.accept_invite", return_value=False
+                "gmail_subscriber.services.accept_invite",
+                return_value=InviteOutcome.UNCLEAR,
             ) as accept,
             patch("gmail_subscriber.services.is_acceptable_date", return_value=True),
             redirect_stdout(io.StringIO()),
         ):
-            with self.assertRaisesRegex(RuntimeError, "needs manual review"):
-                process_notification(
-                    self.gmail, "user@example.com", "15", path=self.path
-                )
+            for _ in range(2):
+                with self.assertRaisesRegex(RuntimeError, "released for retry"):
+                    process_notification(
+                        self.gmail, "user@example.com", "15", path=self.path
+                    )
+        self.assertEqual(accept.call_count, 2)
+        with history_state(self.path) as state:
+            self.assertEqual(
+                state.execute("SELECT COUNT(*) FROM accepted_invites").fetchone()[0], 0
+            )
+
+    def test_unavailable_invite_is_not_retried_and_frees_the_date(self):
+        self.gmail.users().history().list().execute.return_value = {
+            "history": [
+                {"messagesAdded": [{"message": {"id": "one", "labelIds": ["INBOX"]}}]}
+            ],
+            "historyId": "20",
+        }
+        self.gmail.users().messages().get().execute.return_value = api_message(
+            subject="Substitute bowler request for Player One; 10/13/2026",
+            body="Please accept: http://email.dacrsc.com/c/invite-one",
+        )
+        with (
+            patch(
+                "gmail_subscriber.services.accept_invite",
+                return_value=InviteOutcome.UNAVAILABLE,
+            ) as accept,
+            patch("gmail_subscriber.services.is_acceptable_date", return_value=True),
+            redirect_stdout(io.StringIO()),
+        ):
+            process_notification(self.gmail, "user@example.com", "15", path=self.path)
             process_notification(self.gmail, "user@example.com", "15", path=self.path)
         accept.assert_called_once()
         with history_state(self.path) as state:
             self.assertEqual(
-                state.execute("SELECT COUNT(*) FROM accepted_invites").fetchone()[0], 0
+                state.execute("SELECT COUNT(*) FROM invite_date_claims").fetchone()[0],
+                0,
             )
 
     def test_existing_accepted_or_pending_date_blocks_invite(self):
@@ -332,7 +366,8 @@ class NotificationTests(unittest.TestCase):
                     "gmail_subscriber.services.is_acceptable_date", return_value=True
                 ),
                 patch(
-                    "gmail_subscriber.services.accept_invite", return_value=True
+                    "gmail_subscriber.services.accept_invite",
+                    return_value=InviteOutcome.CONFIRMED,
                 ) as accept,
                 redirect_stdout(io.StringIO()),
             ):

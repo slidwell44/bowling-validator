@@ -6,7 +6,7 @@ from threading import Event, Thread
 
 from playwright.sync_api import sync_playwright
 
-from form_automation.services import accept_invite, decline_invite
+from form_automation.services import InviteOutcome, accept_invite, decline_invite
 
 
 class InviteBrowserTests(unittest.TestCase):
@@ -81,16 +81,25 @@ class InviteBrowserTests(unittest.TestCase):
 
     def test_accepts_dynamic_button_without_waiting_for_slow_image(self):
         started = time.monotonic()
-        self.assertTrue(accept_invite(self.url, timeout_ms=5000))
-        self.assertTrue(self.image_requested.is_set())
+        self.assertEqual(
+            accept_invite(self.url, timeout_ms=5000), InviteOutcome.CONFIRMED
+        )
         self.assertFalse(self.image_completed.is_set())
         self.assertGreater(time.monotonic() - started, 0)
 
     def test_declines_dynamic_button(self):
-        self.assertTrue(decline_invite(self.url, timeout_ms=5000))
+        self.assertEqual(
+            decline_invite(self.url, timeout_ms=5000), InviteOutcome.CONFIRMED
+        )
 
     def test_missing_button_is_not_reported_as_success(self):
-        self.assertFalse(accept_invite(self.url + "/missing", timeout_ms=300))
+        self.assertEqual(
+            accept_invite(self.url + "/missing", timeout_ms=300),
+            InviteOutcome.UNAVAILABLE,
+        )
 
     def test_missing_confirmation_is_not_reported_as_success(self):
-        self.assertFalse(accept_invite(self.url + "/unconfirmed", timeout_ms=300))
+        self.assertEqual(
+            accept_invite(self.url + "/unconfirmed", timeout_ms=300),
+            InviteOutcome.UNCLEAR,
+        )
