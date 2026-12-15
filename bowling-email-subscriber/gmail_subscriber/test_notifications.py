@@ -716,6 +716,7 @@ class PushTests(unittest.TestCase):
     def test_cloud_state_requires_database(self):
         with patch("gmail_subscriber.repositories.GmailSettings") as settings:
             settings.return_value.TOKEN_JSON = "configured"
+            settings.return_value.LOCAL_MODE = False
             settings.return_value.DATABASE_URL = None
             with self.assertRaisesRegex(RuntimeError, "DATABASE_URL"), history_state():
                 self.fail("Must not fall back to ephemeral SQLite")
@@ -725,6 +726,7 @@ class PushTests(unittest.TestCase):
             patch("gmail_subscriber.repositories.GmailSettings") as settings,
             patch("gmail_subscriber.repositories.psycopg.connect") as connect,
         ):
+            settings.return_value.LOCAL_MODE = False
             settings.return_value.DATABASE_URL.get_secret_value.return_value = (
                 "postgresql://test"
             )
@@ -760,6 +762,7 @@ class PushTests(unittest.TestCase):
             patch("gmail_subscriber.repositories.GmailSettings") as settings,
             patch("gmail_subscriber.repositories.psycopg.connect") as connect,
         ):
+            settings.return_value.LOCAL_MODE = False
             settings.return_value.DATABASE_URL.get_secret_value.return_value = (
                 "postgresql://test"
             )

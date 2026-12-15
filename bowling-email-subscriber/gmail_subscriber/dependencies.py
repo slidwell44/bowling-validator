@@ -4,6 +4,7 @@ from typing import Annotated, Any
 
 from fastapi import Depends
 
+from config import GmailSettings
 from gmail_subscriber.repositories import MailboxRepository
 from gmail_subscriber.services import GmailSubscriberService
 
@@ -14,6 +15,19 @@ def get_gmail_service():
 
 
 def provide_mailbox_repository() -> Iterator[MailboxRepository]:
+    with MailboxRepository.from_settings(create_schema=False) as repository:
+        yield repository
+
+
+def provide_push_queue_repository() -> Iterator[MailboxRepository | None]:
+    """Repository for ack-fast enqueueing, local mode only.
+
+    Yields None in cloud mode so the push handler keeps its synchronous
+    path (and doesn't open a second database connection per delivery).
+    """
+    if not GmailSettings().LOCAL_MODE:
+        yield None
+        return
     with MailboxRepository.from_settings(create_schema=False) as repository:
         yield repository
 
