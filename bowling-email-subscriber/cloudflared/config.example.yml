@@ -1,0 +1,18 @@
+# Example cloudflared config for local hosting (docs/local-hosting.md).
+# Copy to ~/.cloudflared/config.yml and fill in your tunnel UUID,
+# credentials file, and hostname. The DNS record is created with:
+#   cloudflared tunnel route dns bowling-subscriber bowling.riftspansystems.com
+tunnel: <tunnel-uuid>
+credentials-file: /home/you/.cloudflared/<tunnel-uuid>.json
+
+ingress:
+  - hostname: bowling.riftspansystems.com
+    service: http://127.0.0.1:8000
+    originRequest:
+      # Pub/Sub expects a fast ack; the app now acks after enqueueing,
+      # so this is just a ceiling for a wedged origin.
+      connectTimeout: 10s
+      noTLSVerify: false
+  # Required catch-all: everything else gets a 404 from cloudflared
+  # instead of reaching the app.
+  - service: http_status:404

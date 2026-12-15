@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import time
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,22 @@ logger = logging.getLogger(__name__)
 
 class DatabaseUnavailable(Exception):
     """Raised when the configured database cannot be reached after retries."""
+
+
+def _connect_sqlite(path) -> sqlite3.Connection:
+    """Open the local SQLite state file, hardened for a long-lived process.
+
+    WAL lets the push handler enqueue while the worker drains without
+    blocking on a writer lock; busy_timeout absorbs the remaining
+    contention instead of raising "database is locked"; synchronous=NORMAL
+    is the standard WAL durability/speed tradeoff (a power loss can lose
+    the last transactions but cannot corrupt the database).
+    """
+    connection = sqlite3.connect(path, timeout=30)
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("PRAGMA busy_timeout=30000")
+    connection.execute("PRAGMA synchronous=NORMAL")
+    return connection
 
 
 def _connect_postgres(url: str):
@@ -95,18 +112,36 @@ class MailboxRepository:
             "(mailbox_email TEXT PRIMARY KEY, expiration_ms BIGINT NOT NULL, "
             "updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         )
+        # Durable push queue for local mode: the push handler enqueues and
+        # acks immediately; the background worker drains. Rows survive a
+        # restart, so acking before processing keeps at-least-once delivery.
+        self.connection.execute(
+            "CREATE TABLE IF NOT EXISTS push_queue "
+            "(id TEXT PRIMARY KEY, mailbox_email TEXT NOT NULL, "
+            "history_id TEXT NOT NULL, received_at REAL NOT NULL, "
+            "attempts INTEGER NOT NULL DEFAULT 0, "
+            "next_attempt_at REAL NOT NULL DEFAULT 0)"
+        )
 
     @classmethod
     @contextmanager
     def from_settings(cls, path=STATE_FILE, create_schema: bool = True):
         settings = GmailSettings()
         database_url = settings.DATABASE_URL
-        if settings.TOKEN_JSON and not database_url:
+        if settings.LOCAL_MODE:
+            # Local hosting (docs/local-hosting.md): SQLite is the durable
+            # store on the laptop, so cloud Gmail credentials no longer
+            # imply Postgres. An explicitly configured path wins over the
+            # caller's default; DATABASE_URL is ignored in this mode.
+            if settings.SQLITE_PATH:
+                path = Path(settings.SQLITE_PATH)
+            database_url = None
+        elif settings.TOKEN_JSON and not database_url:
             raise RuntimeError("DATABASE_URL is required with cloud Gmail credentials")
         connection = (
             _connect_postgres(database_url.get_secret_value())
             if database_url
-            else sqlite3.connect(path, timeout=30)
+            else _connect_sqlite(path)
         )
         try:
             repository = cls(
@@ -342,6 +377,58 @@ class MailboxRepository:
             "WHERE mailbox_email = ? AND lease_token = ?",
             (mailbox_email, lease_token),
         )
+
+    # -- Durable push queue (local mode) ---------------------------------
+    # The push handler enqueues and acks; the worker claims the oldest due
+    # row, processes it, then deletes it. Claiming pushes next_attempt_at
+    # out by a lease so a crash mid-processing retries later instead of
+    # losing the notification. History-cursor and message dedupe make
+    # reprocessing a row safe.
+
+    def enqueue_notification(self, mailbox_email: str, history_id: str) -> str:
+        queue_id = uuid.uuid4().hex
+        self._execute(
+            "INSERT INTO push_queue "
+            "(id, mailbox_email, history_id, received_at) VALUES (?, ?, ?, ?)",
+            (queue_id, mailbox_email, history_id, time.time()),
+        )
+        return queue_id
+
+    def claim_next_notification(
+        self, *, lease_seconds: int = 180
+    ) -> tuple[str, str, str, int] | None:
+        """Claim the oldest due notification.
+
+        Returns ``(queue_id, mailbox_email, history_id, attempts)`` or
+        ``None`` when nothing is due.
+        """
+        now = time.time()
+        row = self._execute(
+            "SELECT id, mailbox_email, history_id, attempts FROM push_queue "
+            "WHERE next_attempt_at <= ? ORDER BY received_at LIMIT 1",
+            (now,),
+        ).fetchone()
+        if row is None:
+            return None
+        self._execute(
+            "UPDATE push_queue SET attempts = attempts + 1, "
+            "next_attempt_at = ? WHERE id = ?",
+            (now + lease_seconds, row[0]),
+        )
+        return row[0], row[1], row[2], int(row[3]) + 1
+
+    def complete_notification(self, queue_id: str) -> None:
+        self._execute("DELETE FROM push_queue WHERE id = ?", (queue_id,))
+
+    def defer_notification(self, queue_id: str, *, delay_seconds: float) -> None:
+        self._execute(
+            "UPDATE push_queue SET next_attempt_at = ? WHERE id = ?",
+            (time.time() + delay_seconds, queue_id),
+        )
+
+    def queued_notification_count(self) -> int:
+        row = self._execute("SELECT COUNT(*) FROM push_queue", ()).fetchone()
+        return int(row[0])
 
     def _execute(self, query: str, parameters: tuple[Any, ...]):
         # Each call here is its own committed transaction, so it is safe to

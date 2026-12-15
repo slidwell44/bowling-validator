@@ -28,8 +28,11 @@ from __future__ import annotations
 
 import base64
 import logging
+import queue
 import re
+import threading
 import time
+from concurrent.futures import Future
 from datetime import date, datetime
 from email import policy
 from email.message import EmailMessage
@@ -136,58 +139,181 @@ def respond_to_invite(
     a confirmation, ``UNAVAILABLE`` when there is no response button and
     ``UNCLEAR`` when the click could not be confirmed.
     Raises on navigation or click failures so the caller can retry later.
+
+    When the warm browser is running (local mode, see :func:`warm_browser`)
+    the work is handed to its dedicated thread and reuses the already
+    launched Chromium; otherwise a browser is launched per invite, as
+    before.
     """
-    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+    warm = _warm_browser
+    if warm is not None and warm.is_alive():
+        return warm.submit(invite_url, action, timeout_ms=timeout_ms)
     from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            return _respond_with_browser(
+                browser, invite_url, action, timeout_ms=timeout_ms
+            )
+        finally:
+            browser.close()
+
+
+def _respond_with_browser(
+    browser,
+    invite_url: str,
+    action: Literal["accept", "decline"],
+    *,
+    timeout_ms: int,
+) -> InviteOutcome:
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
     netloc = urlparse(invite_url).netloc
     logger.info("Opening DAC invite page (%s)", netloc)
     started = time.monotonic()
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
+    context = browser.new_context()
+    try:
+        page = context.new_page()
+        # Skip heavy assets; only the button and confirmation text matter.
+        page.route(
+            "**/*",
+            lambda route: (
+                route.abort()
+                if route.request.resource_type in BLOCKED_RESOURCE_TYPES
+                else route.continue_()
+            ),
+        )
+        # Auto-confirm any JavaScript confirm() dialog the site shows.
+        page.on("dialog", lambda dialog: dialog.accept())
+        page.goto(invite_url, wait_until="domcontentloaded", timeout=timeout_ms)
+        logger.info("DAC invite page loaded in %.3fs", time.monotonic() - started)
+        button = _find_response_button(page, action, timeout_ms=timeout_ms)
+        if button is None:
+            logger.error("No %s button found on the invite page", action.title())
+            return InviteOutcome.UNAVAILABLE
+        logger.info("DAC %s button ready in %.3fs", action, time.monotonic() - started)
+        button.click(timeout=timeout_ms)
+        logger.info("DAC %s clicked in %.3fs", action, time.monotonic() - started)
+        response_word = "accepted" if action == "accept" else "declined"
+        confirmation = re.compile(
+            rf"\b({response_word}|confirm|thank|success)\b", re.IGNORECASE
+        )
         try:
-            page = browser.new_page()
-            # Skip heavy assets; only the button and confirmation text matter.
-            page.route(
-                "**/*",
-                lambda route: (
-                    route.abort()
-                    if route.request.resource_type in BLOCKED_RESOURCE_TYPES
-                    else route.continue_()
-                ),
+            page.get_by_text(confirmation).filter(visible=True).first.wait_for(
+                state="visible", timeout=min(timeout_ms, CONFIRMATION_WAIT_MS)
             )
-            # Auto-confirm any JavaScript confirm() dialog the site shows.
-            page.on("dialog", lambda dialog: dialog.accept())
-            page.goto(invite_url, wait_until="domcontentloaded", timeout=timeout_ms)
-            logger.info("DAC invite page loaded in %.3fs", time.monotonic() - started)
-            button = _find_response_button(page, action, timeout_ms=timeout_ms)
-            if button is None:
-                logger.error("No %s button found on the invite page", action.title())
-                return InviteOutcome.UNAVAILABLE
-            logger.info(
-                "DAC %s button ready in %.3fs", action, time.monotonic() - started
+        except PlaywrightTimeoutError:
+            logger.warning(
+                "%s clicked but no confirmation text detected", action.title()
             )
-            button.click(timeout=timeout_ms)
-            logger.info("DAC %s clicked in %.3fs", action, time.monotonic() - started)
-            response_word = "accepted" if action == "accept" else "declined"
-            confirmation = re.compile(
-                rf"\b({response_word}|confirm|thank|success)\b", re.IGNORECASE
-            )
-            try:
-                page.get_by_text(confirmation).filter(visible=True).first.wait_for(
-                    state="visible", timeout=min(timeout_ms, CONFIRMATION_WAIT_MS)
-                )
-            except PlaywrightTimeoutError:
-                logger.warning(
-                    "%s clicked but no confirmation text detected", action.title()
-                )
-                return InviteOutcome.UNCLEAR
-            logger.info(
-                "DAC invite %s confirmed in %.3fs", action, time.monotonic() - started
-            )
-            return InviteOutcome.CONFIRMED
-        finally:
-            browser.close()
+            return InviteOutcome.UNCLEAR
+        logger.info(
+            "DAC invite %s confirmed in %.3fs", action, time.monotonic() - started
+        )
+        return InviteOutcome.CONFIRMED
+    finally:
+        context.close()
+
+
+class _WarmBrowser(threading.Thread):
+    """Owns one long-lived headless Chromium on a dedicated thread.
+
+    Playwright's sync API is thread-affine, so the browser must be created
+    and used from a single thread; callers submit jobs and wait on a
+    future. Each invite gets a fresh browser context (no shared cookies
+    or storage), but skips the Chromium launch, which is the slowest part
+    of the accept path after the network. If the browser dies, the next
+    job relaunches it.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(name="dac-warm-browser", daemon=True)
+        self._jobs: queue.Queue = queue.Queue()
+        self._ready = threading.Event()
+
+    def submit(
+        self,
+        invite_url: str,
+        action: Literal["accept", "decline"],
+        *,
+        timeout_ms: int,
+    ) -> InviteOutcome:
+        future: Future[InviteOutcome] = Future()
+        self._jobs.put((invite_url, action, timeout_ms, future))
+        # Generous ceiling: navigation + click + confirmation waits are
+        # each bounded by timeout_ms inside the job.
+        return future.result(timeout=timeout_ms / 1000 * 3 + 30)
+
+    def run(self) -> None:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as playwright:
+            browser = None
+            while True:
+                job = self._jobs.get()
+                if job is None:  # shutdown sentinel
+                    break
+                invite_url, action, timeout_ms, future = job
+                try:
+                    if browser is None or not browser.is_connected():
+                        if browser is not None:
+                            logger.warning("Warm Chromium died; relaunching")
+                        browser = playwright.chromium.launch(headless=True)
+                        logger.info("Warm Chromium ready")
+                    self._ready.set()
+                    future.set_result(
+                        _respond_with_browser(
+                            browser, invite_url, action, timeout_ms=timeout_ms
+                        )
+                    )
+                except Exception as exc:  # noqa: BLE001 - forwarded to caller
+                    # A dead browser surfaces as a job failure; drop it so
+                    # the next invite relaunches instead of failing again.
+                    if browser is not None and not browser.is_connected():
+                        browser = None
+                    future.set_exception(exc)
+            if browser is not None:
+                browser.close()
+
+    def stop(self) -> None:
+        self._jobs.put(None)
+
+
+_warm_browser: _WarmBrowser | None = None
+_warm_browser_lock = threading.Lock()
+
+
+def warm_browser() -> None:
+    """Start the warm Chromium thread (idempotent).
+
+    Launch happens lazily on the first job; to pay that cost at startup
+    instead of on the first invite, callers can submit nothing and rely
+    on :func:`prewarm_browser`.
+    """
+    global _warm_browser
+    with _warm_browser_lock:
+        if _warm_browser is None or not _warm_browser.is_alive():
+            _warm_browser = _WarmBrowser()
+            _warm_browser.start()
+
+
+def prewarm_browser() -> None:
+    """Launch Chromium now so the first invite doesn't pay for it.
+
+    Submits a no-op job (``about:blank`` has no Accept button, so it
+    returns UNAVAILABLE after the short element wait) and blocks until
+    the browser is up. Failures are logged, not raised: the per-invite
+    path can still launch on demand.
+    """
+    warm_browser()
+    warm = _warm_browser
+    assert warm is not None
+    try:
+        warm.submit("about:blank", "accept", timeout_ms=1000)
+        logger.info("Chromium pre-warmed")
+    except Exception:
+        logger.exception("Chromium pre-warm failed; will launch on demand")
 
 
 def _find_response_button(

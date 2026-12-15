@@ -10,12 +10,17 @@ from google.auth.exceptions import GoogleAuthError
 from pydantic import BaseModel, Field, field_validator
 
 from config import GmailSettings
-from gmail_subscriber.dependencies import provide_gmail_subscriber_service
+from gmail_subscriber.dependencies import (
+    provide_gmail_subscriber_service,
+    provide_push_queue_repository,
+)
+from gmail_subscriber.repositories import MailboxRepository
 from gmail_subscriber.services import (
     GmailProcessingBusy,
     GmailQuotaExceeded,
     GmailSubscriberService,
 )
+from gmail_subscriber.worker import notify_queued
 
 router = APIRouter(prefix="/gmail-subscriber")
 logger = logging.getLogger(__name__)
@@ -170,6 +175,9 @@ def receive_push(
     service: Annotated[
         GmailSubscriberService, Depends(provide_gmail_subscriber_service)
     ],
+    queue_repository: Annotated[
+        MailboxRepository | None, Depends(provide_push_queue_repository)
+    ] = None,
 ):
     delivery_id = envelope.message.message_id or "unknown"
     logger.info("Received authenticated Pub/Sub delivery %s", delivery_id)
@@ -187,6 +195,29 @@ def receive_push(
         notification.emailAddress,
         notification.historyId,
     )
+    if queue_repository is not None:
+        # Local mode: persist first, ack immediately, let the background
+        # worker process. The queue row is durable, so acking before
+        # processing still guarantees at-least-once handling; if the
+        # enqueue itself fails, return 503 so Pub/Sub redelivers.
+        try:
+            queue_id = queue_repository.enqueue_notification(
+                notification.emailAddress, notification.historyId
+            )
+        except Exception:
+            logger.exception("Could not enqueue Pub/Sub delivery %s", delivery_id)
+            return Response(
+                "Could not persist notification; retry later",
+                status_code=503,
+                headers={"Retry-After": "30"},
+            )
+        notify_queued()
+        logger.info(
+            "Queued Gmail notification %s; acknowledging delivery %s with HTTP 204",
+            queue_id,
+            delivery_id,
+        )
+        return Response(status_code=204)
     try:
         service.process_notification(notification.emailAddress, notification.historyId)
     except GmailProcessingBusy:
